@@ -22,6 +22,8 @@ final class AgentUsageService: ObservableObject {
     static let shared = AgentUsageService()
 
     @Published private(set) var snapshot = AgentUsageSnapshot()
+    @Published private(set) var weeklyUsage = AgentWeeklyUsage()
+    @Published private(set) var weeklyHistoryFailed = false
     /// When the Claude app last saved the plan's limits; nil when it never has.
     @Published private(set) var claudeAppChecked: Date?
     @Published private(set) var claudeAccountChecking = false
@@ -33,7 +35,7 @@ final class AgentUsageService: ObservableObject {
     let events = PassthroughSubject<AgentUsageEvent, Never>()
 
     /// The history the island can show: thirteen weeks for the activity map.
-    static let horizon = TimeInterval(AgentUsageSnapshot.dayCount) * 86_400
+    static let horizon = AgentUsageSnapshot.historyDuration
     private static let tick: TimeInterval = 30
     /// File events report a written file only once it closes, and some
     /// agents keep their log open for the whole session: logs written in the
@@ -86,6 +88,9 @@ final class AgentUsageService: ObservableObject {
     private var readerCancellation: Cancellation?
     private var enabled: Set<AgentProvider> = []
     private var store = AgentUsageStore()
+    private var weeklyHistory = AgentWeeklyUsage()
+    private var weeklySaveFailed = false
+    private var claudeWeeklyScope: String?
     private var cursors: [String: AgentLogCursor] = [:]
     private var watcher: AgentLogWatcher?
     private var watchedRoots: [AgentLogRoot] = []
@@ -176,7 +181,7 @@ final class AgentUsageService: ObservableObject {
         startTimer()
         queue.async { [self] in
             guard readerSession >= 0 else { return }
-            watch(AgentLogRoot.all(home: home, claudeProfile: readerClaudeProfile).filter { enabled.contains($0.provider) })
+            watch(AgentLogRoot.all(home: home, claudeProfile: readerClaudeProfile, providers: enabled))
             filesChanged([], rescan: true)
             startPolling()
             // Time went by meanwhile: a window or the day may have moved on.
@@ -206,6 +211,8 @@ final class AgentUsageService: ObservableObject {
         pricesInFlight = false
         pricesSaved = nil
         snapshot = AgentUsageSnapshot()
+        weeklyUsage = AgentWeeklyUsage()
+        weeklyHistoryFailed = false
         claudeAppChecked = nil
         claudeAccountIdentity = nil
         queue.async { [self] in
@@ -249,12 +256,29 @@ final class AgentUsageService: ObservableObject {
         }
     }
 
+    /// The existing account reader supplies identified default-home readings;
+    /// unscoped session logs cannot select an account for persistent history.
+    func noteWeeklyCodexLimits(_ reading: AgentLimits?) {
+        guard running, !paused, providers.contains(.codex) else { return }
+        let expectedSession = session
+        queue.async { [self] in
+            guard readerSession == expectedSession, enabled.contains(.codex) else { return }
+            var changed = weeklyHistory.selectAccount(reading?.accountScope, provider: .codex)
+            if let reading, weeklyHistory.record(reading, now: Date()) { changed = true }
+            if changed {
+                weeklySaveFailed = !AgentWeeklyUsageFile.save(weeklyHistory, to: AgentWeeklyUsageFile.url)
+                schedulePublish()
+            }
+        }
+    }
+
     /// Reads local fallbacks immediately and asks Claude for fresh account
-    /// limits. A Settings preview reads too, without counting as the page.
+    /// limits. A Settings preview reads only local fallbacks, without
+    /// counting as the page or requesting a fresh account check.
     func pageDidAppear(preview: Bool = false) {
         if !preview { pageVisible = true }
         guard running else { return }
-        refreshClaudeLimits(pageShows: true)
+        if !preview { refreshClaudeLimits(pageShows: true) }
         queue.async { [self] in
             guard readerSession >= 0 else { return }
             readClaudePlan()
@@ -291,6 +315,11 @@ final class AgentUsageService: ObservableObject {
             readerSession = session
             readerCancellation = cancellation
             enabled = providers
+            let weekly = AgentWeeklyUsageFile.load(from: AgentWeeklyUsageFile.url)
+            weeklyHistory = weekly.history
+            weeklyHistory.selectAccount(nil, provider: .codex)
+            weeklyHistory.selectAccount(nil, provider: .claude)
+            weeklySaveFailed = weekly.failed
             readerClaudeProfile = claudeProfile
             store = AgentUsageStore()
             cursors.removeAll()
@@ -298,11 +327,17 @@ final class AgentUsageService: ObservableObject {
             loadPrices()
             // Keep the loading state until all initial history has been read.
             let horizon = Date().addingTimeInterval(-Self.horizon)
-            let roots = AgentLogRoot.all(home: home, claudeProfile: claudeProfile).filter { providers.contains($0.provider) }
+            let roots = AgentLogRoot.all(home: home, claudeProfile: claudeProfile, providers: providers)
+            let cursorRoot = roots.first { $0.provider == .cursor }?.url
             let files = AgentLogReader.discover(roots, since: horizon)
             // Resumes where the last launch stopped, among the logs there now.
             if let saved = AgentUsageArchive.load(), saved.providers == providers {
-                let resumed = AgentUsageArchive.resume(saved, logs: Set(files.map(\.path)), since: horizon)
+                guard let resumed = AgentUsageArchive.resume(saved, logs: Set(files.map(\.path)), since: horizon, cursorRoot: cursorRoot,
+                                                            shouldContinue: { !cancellation.isCancelled }) else {
+                    // Stopping here keeps the last complete checkpoint on disk.
+                    readerSession = -1
+                    return
+                }
                 (store, cursors) = (resumed.store, resumed.cursors)
                 // What the resume took back leaves the disk at the next save.
                 if resumed.unchanged { savedMark = progressMark }
@@ -310,7 +345,7 @@ final class AgentUsageService: ObservableObject {
             for file in files {
                 // A stop while reading leaves the rest for the next start.
                 guard !cancellation.isCancelled else { return }
-                read(file.path, provider: file.provider)
+                read(file.path, provider: file.provider, cursorRoot: cursorRoot)
             }
             guard !cancellation.isCancelled else { return }
             let now = Date()
@@ -348,16 +383,24 @@ final class AgentUsageService: ObservableObject {
 
     /// Saves what was read, when reading moved on since the last save. Runs
     /// on `queue`.
-    private func saveProgress() {
-        guard readerSession >= 0 else { return }
+    private func saveProgress(now: Date = Date()) {
+        // Restored copies have no individual readings until replay. A stop
+        // between them must keep the archive that still contains their total.
+        guard readerSession >= 0, !cursors.values.contains(where: \.needsUsageReplay) else { return }
+        // Quiet transcripts can age out without another read.
+        let horizon = now.addingTimeInterval(-AgentUsageSnapshot.historyDuration)
+        for cursor in cursors.values where cursor.provider == .cursor {
+            cursor.dropCursorCoverage(before: horizon)
+        }
         let mark = progressMark
-        lastSave = Date()
+        lastSave = now
         guard mark != savedMark else { return }
         // A log that started over while running still counts what its old
         // contents gave. Left out, the next launch reads it as rewritten.
+        // Cursor retracts the old readings when it replays a transcript.
         // Nothing from OpenCode's database is saved. Its open replies and
         // sessions live only in memory, so each launch reads it again.
-        let kept = cursors.values.filter { !$0.restarted && $0.provider != .opencode }
+        let kept = cursors.values.filter { $0.provider == .cursor || (!$0.restarted && $0.provider != .opencode) }
         let contents = AgentUsageArchive.Contents(providers: enabled, store: store.saved, cursors: kept.map(\.saved))
         if AgentUsageArchive.save(contents) { savedMark = mark }
     }
@@ -372,6 +415,14 @@ final class AgentUsageService: ObservableObject {
             hasher.combine(cursor.path)
             hasher.combine(cursor.offset)
             hasher.combine(cursor.identity)
+            if cursor.provider == .cursor {
+                hasher.combine(cursor.modified)
+                hasher.combine(cursor.cursorPrefix.boundaryChecksum)
+                hasher.combine(cursor.cursorPrefix.needsVerification)
+                hasher.combine(cursor.state.cursorUnmeteredMinutes.count)
+                hasher.combine(cursor.state.cursorUnmeteredResponses.count)
+                hasher.combine(cursor.state.cursorUndatedResponseThrough)
+            }
             return mark &+ hasher.finalize()
         }
     }
@@ -411,7 +462,7 @@ final class AgentUsageService: ObservableObject {
     private func syncPolling(now: Date = Date()) {
         guard let poller else { return }
         let wanted = !store.turns.isEmpty || !store.waiting.isEmpty
-            || cursors.values.contains { now.timeIntervalSince($0.modified) < Self.pollWindow }
+            || cursors.values.contains { $0.cursorPrefix.needsVerification || now.timeIntervalSince($0.modified) < Self.pollWindow }
         guard wanted != polling else { return }
         polling = wanted
         if wanted {
@@ -435,8 +486,19 @@ final class AgentUsageService: ObservableObject {
             if let mark = key.firstIndex(of: "#") { working.insert(String(key[..<mark])) }
         }
         var changed = false
-        for (path, cursor) in cursors
-        where working.contains(path) || now.timeIntervalSince(cursor.modified) < window {
+        let cursorRoot = watchedRoots.first { $0.provider == .cursor }?.url
+        for (path, cursor) in cursors {
+            if cursor.provider == .cursor && (cursorRoot == nil || cursor.cursorAccess?.root.path != cursorRoot?.path) {
+                cursors[path] = nil
+                store.forget(files: [path])
+                changed = true
+                continue
+            }
+            if cursor.cursorPrefix.needsVerification {
+                if read(path, provider: cursor.provider) { changed = true }
+                continue
+            }
+            guard working.contains(path) || now.timeIntervalSince(cursor.modified) < window else { continue }
             if cursor.provider == .opencode {
                 // A database changes in place: its write-ahead log grows instead.
                 if let modified = AgentOpenCodeReader.modified(path), modified <= cursor.modified { continue }
@@ -444,9 +506,20 @@ final class AgentUsageService: ObservableObject {
                 continue
             }
             var info = stat()
-            let exists = stat(path, &info) == 0
+            let exists: Bool
+            if cursor.provider == .cursor {
+                if let checked = cursor.cursorAccess?.info(at: path) {
+                    info = checked
+                    exists = true
+                } else {
+                    exists = false
+                }
+            } else {
+                exists = stat(path, &info) == 0
+            }
+            let cursorRewrite = cursor.provider == .cursor && exists && AgentLogCursor.modificationDate(info) != cursor.modified
             guard !exists || UInt64(max(0, info.st_size)) != cursor.offset
-                    || UInt64(info.st_ino) != cursor.identity else { continue }
+                    || UInt64(info.st_ino) != cursor.identity || cursorRewrite else { continue }
             if read(path, provider: cursor.provider) { changed = true }
         }
         return changed
@@ -497,16 +570,28 @@ final class AgentUsageService: ObservableObject {
     /// True when the log had entries to apply, or was gone and took a
     /// working turn with it.
     @discardableResult
-    private func read(_ path: String, provider: AgentProvider) -> Bool {
+    private func read(_ changedPath: String, provider: AgentProvider, cursorRoot: URL? = nil) -> Bool {
         guard let cancellation = readerCancellation, !cancellation.isCancelled else { return false }
+        if provider == .cursor {
+            guard let root = cursorRoot ?? watchedRoots.first(where: { $0.provider == .cursor })?.url,
+                  AgentLogRoot(provider: .cursor, url: root).accepts(changedPath) else { return false }
+            let selection = CursorTranscriptFiles(path: changedPath).select(root: root, cursors: &cursors, store: store)
+            guard let path = selection.path else { return selection.changed }
+            let cursor = cursors[path] ?? AgentLogCursor(path: path, provider: .cursor, cursorRoot: root)
+            cursors[path] = cursor
+            let now = Date()
+            return AgentLogReader.readCursor(cursor, into: store, now: now, since: now.addingTimeInterval(-Self.horizon),
+                                             shouldContinue: { !cancellation.isCancelled }, report: report) || selection.changed
+        }
+        let path = changedPath
         guard FileManager.default.fileExists(atPath: path) else {
             cursors[path] = nil
             return store.forget(file: path)
         }
         let cursor = cursors[path] ?? AgentLogCursor(path: path, provider: provider)
         cursors[path] = cursor
-        var changed = false
         let now = Date()
+        var changed = false
         let consume: (Data) -> Void = { [self] line in
             // Apply in log order while the chunk is alive instead of retaining
             // every parsed entry until a potentially multi-gigabyte file ends.
@@ -533,6 +618,11 @@ final class AgentUsageService: ObservableObject {
 
     private func watch(_ roots: [AgentLogRoot]) {
         let existing = roots.filter(\.exists)
+        let cursorRoot = existing.first { $0.provider == .cursor }?.url
+        for (path, cursor) in cursors where cursor.provider == .cursor && cursor.cursorAccess?.root.path != cursorRoot?.path {
+            cursors[path] = nil
+            store.forget(files: [path])
+        }
         watchedRoots = existing
         lastRootCheck = Date()
         if watcher == nil {
@@ -548,7 +638,14 @@ final class AgentUsageService: ObservableObject {
         defer { syncPolling() }
         var changed = false
         if rescan {
-            for file in AgentLogReader.discover(watchedRoots, since: Date().addingTimeInterval(-Self.horizon)) {
+            let files = AgentLogReader.discover(watchedRoots, since: Date().addingTimeInterval(-Self.horizon))
+            let cursorFiles = Set(files.lazy.filter { $0.provider == .cursor }.map(\.path))
+            for (path, cursor) in cursors where cursor.provider == .cursor && !cursorFiles.contains(path) {
+                cursors[path] = nil
+                store.forget(files: [path])
+                changed = true
+            }
+            for file in files {
                 if read(file.path, provider: file.provider) { changed = true }
             }
         } else {
@@ -589,13 +686,19 @@ final class AgentUsageService: ObservableObject {
             // A log kept open through a long pause reports nothing when work
             // resumes; the day's logs are looked at less often than recent ones.
             var changed = pollOpenLogs(within: 86_400)
+            if weeklyHistory.prune(now: now) {
+                weeklySaveFailed = !AgentWeeklyUsageFile.save(weeklyHistory, to: AgentWeeklyUsageFile.url)
+                changed = true
+            }
             // A folder that appears later, like a first Codex session, is
             // picked up without a restart.
             if now.timeIntervalSince(lastRootCheck) > 300 {
-                let roots = AgentLogRoot.all(home: home, claudeProfile: readerClaudeProfile).filter { enabled.contains($0.provider) }
+                let roots = AgentLogRoot.all(home: home, claudeProfile: readerClaudeProfile, providers: enabled)
                 if roots.filter(\.exists) != watchedRoots {
+                    changed = true
+                    let cursorRoot = roots.first { $0.provider == .cursor }?.url
                     for file in AgentLogReader.discover(roots, since: now.addingTimeInterval(-Self.horizon)) {
-                        if read(file.path, provider: file.provider) { changed = true }
+                        if read(file.path, provider: file.provider, cursorRoot: cursorRoot) { changed = true }
                     }
                     watch(roots)
                 }
@@ -605,7 +708,7 @@ final class AgentUsageService: ObservableObject {
             readClaudeApp(now: now)
             checkLimits()
             reportRenewals(now: now)
-            if now.timeIntervalSince(lastSave) >= Self.saveInterval { saveProgress() }
+            if now.timeIntervalSince(lastSave) >= Self.saveInterval { saveProgress(now: now) }
             // Publish only when stored values or sliding time windows change.
             if changed || inputs != before || AgentUsageSummary.movesWithClock(published, now: now) {
                 schedulePublish()
@@ -639,7 +742,20 @@ final class AgentUsageService: ObservableObject {
         var plans: [AgentProvider: AgentPlan] = [:]
         if let claudePlan { plans[.claude] = claudePlan }
         if let codex = AgentPlans.codex(planType: store.codexPlan) { plans[.codex] = codex }
-        let next = store.snapshot(plans: plans, providers: enabled, now: Date())
+        let hasCursor = watchedRoots.contains { $0.provider == .cursor }
+        let transcripts = hasCursor ? cursors.values.filter { $0.provider == .cursor } : []
+        let next = store.snapshot(plans: plans, providers: enabled, now: Date(), cursorProjectsFound: hasCursor,
+                                  cursorActivity: transcripts.map { $0.transcriptActivity(in: store) },
+                                  cursorLastActivity: transcripts.compactMap(\.state.cursorLastActivity).max())
+        var weeklyChanged = weeklyHistory.prune(now: Date())
+        for reading in store.limits.values where enabled.contains(reading.provider) {
+            if weeklyHistory.record(reading, now: Date()) { weeklyChanged = true }
+        }
+        if weeklyChanged {
+            weeklySaveFailed = !AgentWeeklyUsageFile.save(weeklyHistory, to: AgentWeeklyUsageFile.url)
+        }
+        let weekly = weeklyHistory
+        let weeklyFailed = weeklySaveFailed
         published = next
         checkBudget(next)
         let checked = enabled.contains(.claude) ? claudeAppSamples.last(where: {
@@ -654,6 +770,8 @@ final class AgentUsageService: ObservableObject {
             if self.claudeAccountIdentity != identity { self.claudeAccountIdentity = identity }
             if self.pricesUpdated != prices { self.pricesUpdated = prices }
             if self.snapshot != next { self.snapshot = next }
+            if self.weeklyUsage != weekly { self.weeklyUsage = weekly }
+            if self.weeklyHistoryFailed != weeklyFailed { self.weeklyHistoryFailed = weeklyFailed }
         }
     }
 
@@ -716,7 +834,7 @@ final class AgentUsageService: ObservableObject {
         let spent = snapshot.usage(.today).total.cost
         guard spent >= budget, budgetDay != today else { return }
         budgetDay = today
-        report(.budgetReached(spent: spent, budget: budget))
+        report(.budgetReached(spent: spent, budget: budget, partial: snapshot.hasPartialCost(.today)))
     }
 
     // MARK: Plans and limits
@@ -738,12 +856,18 @@ final class AgentUsageService: ObservableObject {
         }
         guard let identity = reading.identity else {
             claudePlan = nil
+            claudeWeeklyScope = nil
+            if weeklyHistory.selectAccount(nil, provider: .claude) { schedulePublish() }
             claudeOrganization = nil
             claudeIdentity = nil
             claudeAccountLimits = nil
             store.clearLimits(.claude)
             return
         }
+        let scope = AgentWeeklyAccount.scope(identifier: identity.account ?? identity.email,
+                                             organization: identity.organization)
+        if weeklyHistory.selectAccount(weeklyHistory.claudeAccountInvalidated == true ? nil : scope, provider: .claude) { schedulePublish() }
+        claudeWeeklyScope = scope
         claudeIdentity = identity
         claudeOrganization = identity.organization
         claudePlan = reading.plan
@@ -766,7 +890,9 @@ final class AgentUsageService: ObservableObject {
         if !readerClaudeProfile.isDefault {
             claudeAppModified = nil
             claudeAppSamples = []
-            if let reading = AgentClaudeServer.current(claudeAccountLimits, now: now) {
+            if var reading = AgentClaudeServer.current(claudeAccountLimits, now: now) {
+                // The chosen profile's verified account feeds Weekly as the default one does.
+                reading.accountScope = claudeWeeklyScope
                 store.setLimits(reading)
             } else {
                 store.clearLimits(.claude)
@@ -791,7 +917,10 @@ final class AgentUsageService: ObservableObject {
         // one at each save the app makes would read as a new window and warn
         // again; newer wins once the account reading is old.
         let recent = account.flatMap { now.timeIntervalSince($0.observedAt) < AgentClaudeAppUsage.freshness ? $0 : nil }
-        if let latest = recent ?? [desktop, account].compactMap({ $0 }).max(by: { $0.observedAt < $1.observedAt }) {
+        if var latest = recent ?? [desktop, account].compactMap({ $0 }).max(by: { $0.observedAt < $1.observedAt }) {
+            // Desktop identifies an organization, not the individual signed
+            // into Code. It remains useful to Limits, but never weekly history.
+            latest.accountScope = latest.source == .account ? claudeWeeklyScope : nil
             store.setLimits(latest)
         } else {
             store.clearLimits(.claude)
@@ -826,17 +955,34 @@ final class AgentUsageService: ObservableObject {
                 case .success(let summary):
                     self.noteClaudeCheck(nil)
                     self.queue.async {
-                        guard self.readerSession == session, self.enabled.contains(.claude) else { return }
-                        self.readClaudePlan()
-                        guard self.readerClaudeProfile == profile, self.claudeIdentity == summary.identity else { return }
-                        self.claudeAccountLimits = summary.limits
-                        self.readClaudeApp(now: Date())
-                        self.checkLimits()
-                        self.schedulePublish()
+                        self.acceptClaudeAccount(summary, session: session, profile: profile)
                     }
                 }
             }
         }
+    }
+
+    /// Reader queue. Only a successful response for the current identity
+    /// can make previously signed-out observations current again.
+    private func acceptClaudeAccount(_ summary: AgentClaudeServer.Summary, session: Int,
+                                     profile: ClaudeAccountProfile) {
+        guard readerSession == session, enabled.contains(.claude) else { return }
+        readClaudePlan()
+        guard readerClaudeProfile == profile, claudeIdentity == summary.identity else { return }
+        if let scope = claudeWeeklyScope, !scope.isEmpty {
+            let wasInvalidated = weeklyHistory.claudeAccountInvalidated == true
+            weeklyHistory.claudeAccountInvalidated = nil
+            weeklyHistory.selectAccount(scope, provider: .claude)
+            // A same-timestamp response need not append a sample, but its
+            // verified recovery must still survive the next process launch.
+            if wasInvalidated {
+                weeklySaveFailed = !AgentWeeklyUsageFile.save(weeklyHistory, to: AgentWeeklyUsageFile.url)
+            }
+        }
+        claudeAccountLimits = summary.limits
+        readClaudeApp(now: Date())
+        checkLimits()
+        schedulePublish()
     }
 
     private func cancelClaudeLimits() {
@@ -862,6 +1008,20 @@ final class AgentUsageService: ObservableObject {
     private func noteClaudeCheck(_ failure: AgentClaudeServer.Failure?) {
         claudeAccountFailure = failure
         claudeAccountUnreachable = failure == .unreachable ? claudeAccountUnreachable + 1 : 0
+        guard failure == .needsSignIn else { return }
+        let session = self.session
+        queue.async { [self] in
+            guard readerSession == session, enabled.contains(.claude) else { return }
+            // Cached profile metadata can outlive a revoked sign-in. Drop
+            // its current reading so publication cannot reselect that account.
+            claudeAccountLimits = nil
+            weeklyHistory.claudeAccountInvalidated = true
+            weeklyHistory.selectAccount(nil, provider: .claude)
+            weeklySaveFailed = !AgentWeeklyUsageFile.save(weeklyHistory, to: AgentWeeklyUsageFile.url)
+            readClaudeApp(now: Date())
+            checkLimits()
+            schedulePublish()
+        }
     }
 
     /// Back online, the checks start over from the shortest wait: those the
